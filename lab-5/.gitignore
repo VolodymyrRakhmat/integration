@@ -1,0 +1,10 @@
+.env
+__pycache__/
+*.pyc
+artifacts/
+.venv/
+.pytest_cache/
+*.csv
+secrets/*
+!secrets/*.example
+!secrets/README.md

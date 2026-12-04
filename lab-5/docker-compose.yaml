@@ -1,0 +1,163 @@
+services:
+   services:
+   postgres:
+    build:
+      context: .
+      dockerfile: Dockerfile.postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # MLflow: tracking server + model registry (operator tool, UI published).
+  # Backend store: database "mlflow" of the PostgreSQL instance above; the
+  # password is read from the db_password secret (URL-encoded) at start-up.
+   mlflow:
+    build: ./mlflow-server
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        PW=$$(python -c "import urllib.parse as u; print(u.quote(open('/run/secrets/db_password').read().strip(), safe=''))") &&
+        exec mlflow server --host 0.0.0.0 --port 5000
+        --backend-store-uri "postgresql+psycopg2://${POSTGRES_USER}:$$PW@postgres:5432/mlflow"
+        --serve-artifacts --artifacts-destination /mlartifacts
+        --allowed-hosts "mlflow:5000,mlflow,localhost:${MLFLOW_PORT:-5000},127.0.0.1:${MLFLOW_PORT:-5000}"
+    secrets:
+      - db_password
+    volumes:
+      - mlartifacts:/mlartifacts
+    ports:
+      # loopback only: the registry is unauthenticated (operator access from this host)
+      - "127.0.0.1:${MLFLOW_PORT:-5000}:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request as u; u.urlopen('http://localhost:5000/health')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Training runs on demand: docker compose run --rm trainer
+  trainer:
+    build:
+      context: .
+      dockerfile: training-service/Dockerfile
+    profiles: ["train"]
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_EXPERIMENT_NAME: house-price
+      MODEL_NAME: ${MODEL_NAME:-house-price}
+      MODEL_ALIAS: ${MODEL_ALIAS:-prod}
+      OPTUNA_TRIALS: ${OPTUNA_TRIALS:-25}
+    depends_on:
+      mlflow:
+        condition: service_healthy
+
+  # No "ports" section: reachable only through the Compose network
+  # (http://forecast-api:8001). Orders API is the single external entry point.
+  forecast-api:
+    build:
+      context: .
+      dockerfile: forecast-service/Dockerfile
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: ${MODEL_NAME:-house-price}
+      MODEL_ALIAS: ${MODEL_ALIAS:-prod}
+      FORECAST_DELAY_MS: ${FORECAST_DELAY_MS:-0}
+    # The registry must be reachable; whether the model alias exists is
+    # checked by the service itself (fail-fast, see README startup order).
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request as u; u.urlopen('http://localhost:8001/health')",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  orders-api:
+    build:
+      context: .
+      dockerfile: orders-service/Dockerfile
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_HOST: postgres
+      FORECAST_URL: http://forecast-api:8001
+      FORECAST_TIMEOUT: ${FORECAST_TIMEOUT}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      BATCH_MAX_ITEMS: ${BATCH_MAX_ITEMS:-50}
+    secrets:
+      - db_password
+      - jwt_secret_key
+    ports:
+      - "${ORDERS_PORT:-8000}:8000"
+    # forecast-api is intentionally NOT a dependency: orders-api must start
+    # and serve requests (with predicted_price = null) even when the
+    # forecasting service is down.
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Observability (Lab 5): scrapes /metrics of orders-api and forecast-api
+  # every 5 s and evaluates monitoring/alerts.yml. Loopback port only.
+  prometheus:
+    image: prom/prometheus:v3.3.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+
+  # Admin password from the grafana_password secret (__FILE convention);
+  # datasource and dashboard are provisioned from the repository.
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/orders.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    secrets:
+      - grafana_password
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+
+secrets:
+  db_password:
+    environment: DB_PASSWORD
+  jwt_secret_key:
+    environment: JWT_SECRET_KEY
+  grafana_password:
+    environment: GRAFANA_PASSWORD
+
+volumes:
+  pgdata:
+  mlartifacts:

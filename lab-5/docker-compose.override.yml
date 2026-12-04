@@ -1,0 +1,7 @@
+secrets:
+  db_password:
+    environment: DB_PASSWORD
+  jwt_secret_key:
+    environment: JWT_SECRET_KEY
+  grafana_password:
+    environment: GRAFANA_PASSWORD
